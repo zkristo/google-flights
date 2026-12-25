@@ -240,3 +240,15 @@ def test_direct_prices_are_used_unless_bags_requested(config):
     res = asyncio.run(Planner(config, hub_list, FakeFlights([kiwi, back]), FakeBuses([]), direct=_FakeDirect({}))
                       .run(replace(HOP_Q, cabin_bag=True)))
     assert res.trips[0].out.flight.price == 50 and any("bags" in w for w in res.warnings)
+
+
+def test_each_airport_and_day_gets_its_own_search(config):
+    flights = FakeFlights([flight("ZAG", "ATH", "2026-11-11T10:00", "2026-11-11T12:00", 20),
+                           flight("ATH", "ZAG", "2026-11-16T10:00", "2026-11-16T12:00", 20)])
+    q = Query("ATH", date(2026, 11, 12), date(2026, 11, 15), out_span=(-2, 1), back_span=(-1, 2))
+    res = plan(config, flights, FakeBuses([]), q, hubs=["ZAG", "BUD"])
+    main = [c for c in flights.calls if "Europe" not in c[:2]]
+    assert len(main) == len(set(main)) == 2 * 2 * 4 and all(c[3] == 0 for c in main)  # never a range: Kiwi caps at 15
+    assert {c[2].day for c in main if c[1] == "ATH"} == {10, 11, 12, 13}
+    assert {c[2].day for c in main if c[0] == "ATH"} == {14, 15, 16, 17}
+    assert res.trips[0].total == 56 and res.searches == len(flights.calls) and res.failed_searches == 0

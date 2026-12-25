@@ -23,7 +23,7 @@ from .models import BusRide, Flight, Leg, PlanResult, Trip
 KEEP_PER_DATE = 6  # cheapest feasible legs kept per travel date and direction
 BATCH = 6  # flights checked for bus connections at a time
 PER_HUB_TRIES = 9  # flights tried per hub to find that hub's cheapest feasible leg
-HOP_CANDIDATES = 8  # cheapest "fly first" airports explored per direction
+HOP_CANDIDATES = 6  # cheapest "fly first" airports explored per direction
 REGION = "Europe"  # where to look for cheap hop flights
 
 
@@ -41,7 +41,7 @@ def spans_night(start: datetime, end: datetime) -> bool:
 class FlightSource(Protocol):
     async def search(self, fly_from: str, fly_to: str, day: date, flex_days: int = 0, adults: int = 1,
                      max_stops: int | None = None, cabin_bag: bool = False, checked_bag: bool = False,
-                     price_to: int | None = None, one_for_city: bool = False) -> list[Flight]: ...
+                     price_to: int | None = None, one_for_city: bool = False, until: date | None = None) -> list[Flight]: ...
 
 
 class BusSource(Protocol):
@@ -64,9 +64,14 @@ class Query:
     checked_bag: bool = False
     min_nights: int | None = None
     top: int = 10
+    out_span: tuple[int, int] | None = None  # days before/after out_date to fly, e.g. (-2, 1); default ±flex
+    back_span: tuple[int, int] | None = None
 
-    def window(self, center: date) -> set[date]:
-        return {center + timedelta(days=k) for k in range(-self.flex, self.flex + 1)}
+    def days(self, direction: str) -> list[date]:
+        """The departure days to search in this direction, in order."""
+        center, span = (self.out_date, self.out_span) if direction == "out" else (self.back_date, self.back_span)
+        lo, hi = span or (-self.flex, self.flex)
+        return [center + timedelta(days=k) for k in range(lo, hi + 1)]
 
     @property
     def bags(self) -> bool:
@@ -90,6 +95,7 @@ class Planner:
         self.progress = progress or (lambda _msg: None)
         self.warnings: list[str] = []
         self._memo: dict[tuple, asyncio.Task] = {}
+        self.searches = self.failed_searches = 0
 
     def _warn(self, msg: str) -> None:
         if msg not in self.warnings:
@@ -99,7 +105,7 @@ class Planner:
         if not self.direct:
             return False
         if q.bags:
-            self._warn("Ryanair/Wizz direct prices skipped because bags were requested (their base fares exclude bags); "
+            self._warn("Ryanair/Wizz/easyJet direct prices skipped because bags were requested (their base fares exclude bags); "
                        "prices are Kiwi's, bags included.")
             return False
         return True
@@ -107,9 +113,11 @@ class Planner:
     # ---------------------------------------------------------------- flights
 
     async def _search(self, label: str, *args, **kwargs) -> list[Flight]:
+        self.searches += 1
         try:
             return await self.flights.search(*args, **kwargs)
         except Exception as exc:
+            self.failed_searches += 1
             self._warn(f"Flight search {label} failed: {exc}")
             return []
 
@@ -117,12 +125,13 @@ class Planner:
         codes = list(self.hubs)
         self.progress(f"Searching flights {len(codes)} airports ⇄ {q.destination} …")
         opts = dict(adults=q.adults, max_stops=q.max_stops, cabin_bag=q.cabin_bag, checked_bag=q.checked_bag)
-        results = await asyncio.gather(
-            *(self._search(f"{c}→{q.destination}", c, q.destination, q.out_date, q.flex, **opts) for c in codes),
-            *(self._search(f"{q.destination}→{c}", q.destination, c, q.back_date, q.flex, **opts) for c in codes))
-        out = [f for batch in results[: len(codes)] for f in batch]
-        back = [f for batch in results[len(codes):] for f in batch]
-        return out, back
+        # one search per airport and day: Kiwi lists 15 flights per answer, so a wider search drops some days
+        out, back = await asyncio.gather(
+            asyncio.gather(*(self._search(f"{c}→{q.destination}", c, q.destination, day, **opts)
+                             for day in q.days("out") for c in codes)),
+            asyncio.gather(*(self._search(f"{q.destination}→{c}", q.destination, c, day, **opts)
+                             for day in q.days("back") for c in codes)))
+        return [f for batch in out for f in batch], [f for batch in back for f in batch]
 
     def _collect(self, flights: list[Flight], attr: str, window: set[date]) -> list[tuple[Hub, Flight]]:
         """Attach each flight to the hub it actually uses (Kiwi may answer "VCE" with TSF flights)."""
@@ -231,16 +240,14 @@ class Planner:
         if s.hop_max_price <= 0 or home is None:
             return []
         cap = s.hop_max_price * q.adults
-        center = q.out_date if direction == "out" else q.back_date
+        days = q.days(direction)
         bags = dict(cabin_bag=q.cabin_bag, checked_bag=q.checked_bag)
-        if direction == "out":
-            cands = await self._search(f"{home.code}→{REGION} under €{cap:g}", home.code, REGION, center, q.flex,
-                                       adults=q.adults, max_stops=0, price_to=int(cap), one_for_city=True, **bags)
-            airports = [f.destination for f in cands]
-        else:
-            cands = await self._search(f"{REGION}→{home.code} under €{cap:g}", REGION, home.code, center, q.flex,
-                                       adults=q.adults, max_stops=0, price_to=int(cap), **bags)
-            airports = [f.origin for f in cands]
+        ends = (home.code, REGION) if direction == "out" else (REGION, home.code)
+        found = await asyncio.gather(*(
+            self._search(f"{ends[0]}→{ends[1]} under €{cap:g}", *ends, day, adults=q.adults, max_stops=0,
+                         price_to=int(cap), one_for_city=direction == "out", **bags) for day in days))
+        cands = sorted((f for batch in found for f in batch), key=lambda f: f.price)
+        airports = [f.destination if direction == "out" else f.origin for f in cands]
         skip = dest_airports | {home.code}
         xs = list(dict.fromkeys(a for a in airports if a not in skip))[:HOP_CANDIDATES]
         if xs:
@@ -251,19 +258,20 @@ class Planner:
     async def _hop_legs_via(self, direction: str, x: str, q: Query, home: Hub, cap: float,
                             dest_airports: set[str], use_direct: bool) -> list[Leg]:
         s = self.settings
-        center = q.out_date if direction == "out" else q.back_date
-        window = q.window(center)
+        days = q.days(direction)
+        window = set(days)
         opts = dict(adults=q.adults, cabin_bag=q.cabin_bag, checked_bag=q.checked_bag)
         if direction == "out":
-            hops, onward = await asyncio.gather(
-                self._search(f"{home.code}→{x}", home.code, x, center, q.flex, max_stops=0, **opts),
-                self._search(f"{x}→{q.destination}", x, q.destination, center, q.flex, max_stops=q.max_stops, **opts))
+            hops, *onward = await asyncio.gather(
+                self._search(f"{home.code}→{x}", home.code, x, days[0], max_stops=0, until=days[-1], **opts),
+                *(self._search(f"{x}→{q.destination}", x, q.destination, d, max_stops=q.max_stops, **opts) for d in days))
             hop_pairs, onward_pairs = {(home.code, x)}, {(x, d) for d in dest_airports}
         else:
-            onward, hops = await asyncio.gather(
-                self._search(f"{q.destination}→{x}", q.destination, x, center, q.flex, max_stops=q.max_stops, **opts),
-                self._search(f"{x}→{home.code}", x, home.code, center, q.flex, max_stops=0, **opts))
+            hops, *onward = await asyncio.gather(
+                self._search(f"{x}→{home.code}", x, home.code, days[0], max_stops=0, until=days[-1], **opts),
+                *(self._search(f"{q.destination}→{x}", q.destination, x, d, max_stops=q.max_stops, **opts) for d in days))
             hop_pairs, onward_pairs = {(x, home.code)}, {(d, x) for d in dest_airports}
+        onward = [f for batch in onward for f in batch]
         if use_direct and self.direct:
             hop_days = window | {min(window) - timedelta(days=1), max(window) + timedelta(days=1)}
             hops, onward = await asyncio.gather(self.direct.improve(hops, hop_pairs, hop_days, q.adults),
@@ -304,14 +312,14 @@ class Planner:
             dest_airports.add(q.destination_airport)
         use_direct = self._use_direct(q)
         if use_direct:
-            self.progress("Checking Ryanair and Wizz Air prices directly …")
+            self.progress("Checking Ryanair, Wizz Air and easyJet prices directly …")
             out_pairs = {(f.origin, f.destination) for f in out_raw if f.stops == 0} | {(h, d) for h in self.hubs for d in dest_airports}
             back_pairs = {(f.origin, f.destination) for f in back_raw if f.stops == 0} | {(d, h) for h in self.hubs for d in dest_airports}
             out_raw, back_raw = await asyncio.gather(
-                self.direct.improve(out_raw, out_pairs, q.window(q.out_date), q.adults),
-                self.direct.improve(back_raw, back_pairs, q.window(q.back_date), q.adults))
-        out_flights = self._collect(out_raw, "origin", q.window(q.out_date))
-        back_flights = self._collect(back_raw, "destination", q.window(q.back_date))
+                self.direct.improve(out_raw, out_pairs, set(q.days("out")), q.adults),
+                self.direct.improve(back_raw, back_pairs, set(q.days("back")), q.adults))
+        out_flights = self._collect(out_raw, "origin", set(q.days("out")))
+        back_flights = self._collect(back_raw, "destination", set(q.days("back")))
         if not out_flights:
             self._warn(f"No outbound flights found from the nearby airports to {q.destination} around {q.out_date}.")
         if not back_flights:
@@ -322,7 +330,9 @@ class Planner:
             self._hop_legs("out", q, dest_airports, use_direct), self._hop_legs("back", q, dest_airports, use_direct))
         for msg in getattr(self.direct, "summary", lambda: [])():
             self._warn(msg)
-        return combine(q, out_legs + hop_out, back_legs + hop_back, self.warnings)
+        res = combine(q, out_legs + hop_out, back_legs + hop_back, self.warnings)
+        res.searches, res.failed_searches = self.searches, self.failed_searches
+        return res
 
 
 def combine(q: Query, out_legs: list[Leg], back_legs: list[Leg], warnings: list[str] | None = None) -> PlanResult:

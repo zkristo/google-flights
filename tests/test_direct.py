@@ -14,6 +14,8 @@ from conftest import FIXTURES, flight
 
 from zagflights.cache import Cache
 from zagflights.pricing import DirectFares, family, merge
+from zagflights.providers.easyjet import FARES_URL as EASYJET_URL
+from zagflights.providers.easyjet import EasyJetClient, parse_daily_fares
 from zagflights.providers.fx import ECB_URL, FxRates, parse_ecb
 from zagflights.providers.ryanair import (FARES_URL, ROUTES_URL, RyanairClient, booking_url,
                                           parse_cheapest_per_day)
@@ -204,3 +206,49 @@ def test_direct_only_fares_get_the_routes_real_flight_time_from_kiwi():
     out = asyncio.run(DirectFares(ra, None).improve([kiwi], {("BTS", "ATH"), ("VIE", "ATH")}, NOV, 1))
     minutes = {(f.origin, f.departure.hour): f.minutes for f in out}
     assert minutes == {("BTS", 12): 130, ("BTS", 16): 130, ("VIE", 16): None}  # VIE: no Kiwi flight to learn from
+
+
+# ------------------------------------------------------------------ easyJet
+
+EASYJET = [  # as the fare calendar answers, one row per day
+    {"flightNumber": "4416", "departureAirport": "VCE", "arrivalAirport": "LYS", "outboundPrice": 44.49,
+     "departureDateTime": "2026-11-09T15:20:00", "arrivalDateTime": "2026-11-09T16:45:00", "serviceError": None},
+    {"flightNumber": "4418", "departureAirport": "VCE", "arrivalAirport": "LYS", "outboundPrice": 91.49,
+     "departureDateTime": "2026-11-10T09:15:00", "arrivalDateTime": "2026-11-10T10:40:00", "serviceError": None},
+    {"flightNumber": "4420", "departureAirport": "VCE", "arrivalAirport": "LYS", "outboundPrice": None,
+     "departureDateTime": "2026-11-11T09:15:00", "arrivalDateTime": "2026-11-11T10:40:00", "serviceError": "sold out"},
+    {"flightNumber": "4422", "departureAirport": "VCE", "arrivalAirport": "LYS", "outboundPrice": 20.0,
+     "departureDateTime": "2026-12-20T09:15:00", "arrivalDateTime": "2026-12-20T10:40:00", "serviceError": None},
+]
+
+
+def test_parse_easyjet_daily_fares():
+    flights = parse_daily_fares(EASYJET, "VCE", "LYS", NOV, adults=1)
+    assert [(f.price, f.departure.day) for f in flights] == [(44.49, 9), (91.49, 10)]  # sold out and other months are left out
+    f = flights[0]
+    assert f.source == "easyjet" and f.flight_numbers == ("U24416",) and f.arrival == datetime(2026, 11, 9, 16, 45)
+    assert "dep=VCE&dest=LYS&dd=2026-11-09" in f.booking_url
+    assert parse_daily_fares(EASYJET, "VCE", "LYS", NOV, adults=2)[0].price == 88.98
+    assert parse_daily_fares([], "VCE", "LYS", NOV, adults=1) == []
+
+
+@respx.mock
+def test_easyjet_reprices_only_routes_it_flies(tmp_path):
+    fares = respx.get(EASYJET_URL).mock(return_value=httpx.Response(200, json=EASYJET))
+    kiwi = replace(flight("VCE", "LYS", "2026-11-09T15:20", "2026-11-09T16:45", 60, "easyJet"), carrier_codes=("EC",))
+    other = replace(flight("BUD", "LYS", "2026-11-09T10:00", "2026-11-09T12:00", 80, "Lufthansa"), carrier_codes=("LH",))
+
+    async def go():
+        async with EasyJetClient(cache=Cache(tmp_path)) as easy:
+            direct = DirectFares(easyjet=easy)
+            return await direct.improve([kiwi, other], {("VCE", "LYS"), ("BUD", "LYS")}, NOV, 1)
+
+    out = asyncio.run(go())
+    assert fares.call_count == 1 and fares.calls[0].request.url.params["departureAirport"] == "VCE"
+    same = [f for f in out if f.origin == "VCE" and f.departure == datetime(2026, 11, 9, 15, 20)]
+    assert [f.price for f in same] == [44.49] and "easyjet.com" in same[0].booking_url
+    assert [f.price for f in out if f.origin == "BUD"] == [80]
+
+
+def test_family_knows_every_easyjet_airline():
+    assert {family((c,)) for c in ("U2", "EC", "DS")} == {"easyjet"} and family(("U2", "LH")) is None

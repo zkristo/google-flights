@@ -15,7 +15,7 @@ wait_cost_per_hour = 0     # value of your time: € per hour of waiting beyond 
 free_wait_hours = 3
 hop_max_price = 50         # also try flying ZAG → any airport under this € first (0 = off), and back the same way
 self_transfer_min = 180    # minimum gap between two separately booked flights
-direct_airlines = true     # check Ryanair and Wizz Air's own prices (cheaper than Kiwi's by a few €)
+direct_airlines = true     # check Ryanair, Wizz Air and easyJet's own prices (cheaper than Kiwi's by a few € to €15)
 
 # The home airport: no long-distance bus, just a transfer from home to the terminal.
 [hubs.ZAG]
@@ -28,6 +28,7 @@ stops = [{ flixbus = "Ljubljana", transfer_min = 50, transfer_cost = 5 }]
 
 [hubs.GRZ]
 name = "Graz"
+enabled = false            # fares are always far above the airports around it
 stops = [{ flixbus = "Graz", transfer_min = 30, transfer_cost = 3 }]
 
 [hubs.TRS]
@@ -49,6 +50,17 @@ name = "Treviso"
 stops = [
     { flixbus = "Treviso Airport", transfer_min = 5, transfer_cost = 0 },
     { flixbus = "Treviso", transfer_min = 25, transfer_cost = 2 },
+]
+
+[hubs.BLQ]
+name = "Bologna"
+stops = [{ flixbus = "Bologna", transfer_min = 25, transfer_cost = 12.8 }]   # Marconi Express
+
+[hubs.BGY]
+name = "Milan Bergamo"
+stops = [
+    { flixbus = "Bergamo Airport", transfer_min = 5, transfer_cost = 0 },
+    { flixbus = "Bergamo", transfer_min = 25, transfer_cost = 3 },
 ]
 
 [hubs.VIE]
@@ -89,4 +101,5 @@ stops = [
 
 [hubs.OSI]
 name = "Osijek"
+enabled = false            # a handful of flights a week
 stops = [{ flixbus = "Osijek", transfer_min = 30, transfer_cost = 5 }]

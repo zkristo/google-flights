@@ -16,14 +16,26 @@ from typing import Any
 import httpx
 
 from ..cache import Cache
-from ..models import Flight
+from ..models import Flight, Segment
 
 KIWI_MCP_URL = "https://mcp.kiwi.com"
 FLIGHT_TTL = 60 * 60  # fares move; keep them for an hour
 
 
+RETRY_WAITS = (2.0, 6.0, 12.0)  # seconds before each retry of a search Kiwi couldn't answer
+GIVE_UP_AFTER = 8  # searches in a row without an answer: Kiwi is refusing us, so stop asking
+
+
 class ProviderError(RuntimeError):
     pass
+
+
+class Overloaded(ProviderError):
+    """Kiwi couldn't answer right now; the same search usually works a little later."""
+
+
+class Refused(ProviderError):
+    """Kiwi is turning this machine away. Asking more only prolongs it, so the rest of the run doesn't."""
 
 
 def parse_mcp_response(body: str, content_type: str = "") -> dict:
@@ -49,7 +61,8 @@ def parse_search_result(message: dict) -> dict:
         raise ProviderError("Kiwi: empty tool result")
     data = json.loads(texts[0])
     if data.get("error"):
-        raise ProviderError(f"Kiwi search error: {data['error']}")
+        kind = Overloaded if "something went wrong" in str(data["error"]).lower() else ProviderError
+        raise kind(f"Kiwi search error: {data['error']}")
     return data
 
 
@@ -65,6 +78,18 @@ def itinerary_to_flight(it: dict) -> Flight:
             carriers.append(name)
         if s.get("carrier") and s["carrier"] not in codes:
             codes.append(s["carrier"])
+    parts: tuple[Segment, ...] = ()
+    if len(segs) > 1:
+        try:
+            parts = tuple(Segment(
+                origin=s["from"], destination=s["to"], origin_name=s.get("fromName") or s["from"],
+                destination_name=s.get("toName") or s["to"],
+                departure=datetime.fromisoformat(s["departureTime"]).replace(tzinfo=None),
+                arrival=datetime.fromisoformat(s["arrivalTime"]).replace(tzinfo=None),
+                minutes=round(s["durationSeconds"] / 60), carrier=s.get("carrierName") or s.get("carrier") or "?",
+            ) for s in segs)
+        except (KeyError, TypeError, ValueError):
+            parts = ()
     return Flight(
         id=str(it.get("id", "")),
         origin=first.get("from") or leg["from"],
@@ -81,6 +106,7 @@ def itinerary_to_flight(it: dict) -> Flight:
         route=tuple(leg.get("route") or ()),
         carrier_codes=tuple(codes),
         minutes=round(leg["durationSeconds"] / 60) if isinstance(leg.get("durationSeconds"), (int, float)) else None,
+        origin_city=first.get("fromCity") or "", destination_city=last.get("toCity") or "", segments=parts,
     )
 
 
@@ -99,6 +125,8 @@ class KiwiClient:
         self._ids = count(1)
         self.url = url
         self.calls = 0
+        self._misses = 0  # searches in a row that got no answer
+        self._refused = False
 
     async def __aenter__(self) -> "KiwiClient":
         if self._http is None:
@@ -115,23 +143,29 @@ class KiwiClient:
         body = {"jsonrpc": "2.0", "id": next(self._ids), "method": "tools/call", "params": {"name": name, "arguments": arguments}}
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
         last_exc: Exception | None = None
-        for attempt in range(3):
+        for wait in (*RETRY_WAITS, None):
             try:
                 async with self._sem:
+                    if self._refused:
+                        raise Refused("Kiwi is refusing searches from this machine")
                     self.calls += 1
                     resp = await self._http.post(self.url, json=body, headers=headers)
+                if resp.status_code == 403:
+                    self._refused = True
+                    raise Refused("Kiwi is refusing searches from this machine (HTTP 403)")
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    raise ProviderError(f"Kiwi HTTP {resp.status_code}")
+                    raise Overloaded(f"Kiwi HTTP {resp.status_code}")
                 if resp.status_code >= 400:
                     raise ProviderError(f"Kiwi HTTP {resp.status_code}: {resp.text[:200]}")
-                return parse_search_result(parse_mcp_response(resp.text, resp.headers.get("content-type", "")))
-            except httpx.TransportError as exc:  # network hiccup → retry
+                data = parse_search_result(parse_mcp_response(resp.text, resp.headers.get("content-type", "")))
+                self._misses = 0
+                return data
+            except (httpx.TransportError, Overloaded) as exc:
                 last_exc = exc
-            except ProviderError as exc:
-                if "HTTP 429" not in str(exc) and "HTTP 5" not in str(exc):
-                    raise
-                last_exc = exc
-            await asyncio.sleep(1.5 * (attempt + 1))
+            if wait is not None:
+                await asyncio.sleep(wait)
+        self._misses += 1
+        self._refused = self._refused or self._misses >= GIVE_UP_AFTER
         raise ProviderError(f"Kiwi request failed: {last_exc}")
 
     async def search(
@@ -146,8 +180,12 @@ class KiwiClient:
         checked_bag: bool = False,
         price_to: int | None = None,
         one_for_city: bool = False,
+        until: date | None = None,
     ) -> list[Flight]:
-        """One-way flights fly_from → fly_to departing on ``day`` ± ``flex_days``, cheapest first.
+        """One-way flights fly_from → fly_to departing on ``day`` ± ``flex_days`` (or ``day`` … ``until``), cheapest first.
+
+        Kiwi answers with the 15 cheapest only, so a search over several days can leave a day out:
+        ask day by day when each day matters.
 
         ``fly_from``/``fly_to`` may also be a region such as "Europe" (with ``price_to`` and
         ``one_for_city`` this answers "where can I fly cheaply from ZAG that day?").
@@ -161,6 +199,8 @@ class KiwiClient:
             "currency": "EUR",
             "sort": "price",
         }
+        if until is not None and until > day:
+            args["departureDateTo"] = until.strftime("%d/%m/%Y")
         if max_stops is not None:
             args["max_sector_stopovers"] = max_stops
         if cabin_bag:

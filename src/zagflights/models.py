@@ -13,6 +13,20 @@ from .config import Hub, Stop
 
 
 @dataclass(frozen=True)
+class Segment:
+    """One take-off and landing of a connecting flight."""
+
+    origin: str
+    destination: str
+    origin_name: str
+    destination_name: str
+    departure: datetime
+    arrival: datetime
+    minutes: int
+    carrier: str
+
+
+@dataclass(frozen=True)
 class Flight:
     id: str
     origin: str
@@ -28,9 +42,12 @@ class Flight:
     booking_url: str
     route: tuple[str, ...] = ()
     carrier_codes: tuple[str, ...] = ()
-    source: str = "kiwi"  # where the price comes from: "kiwi", "ryanair" or "wizz"
+    source: str = "kiwi"  # where the price comes from: "kiwi", "ryanair", "wizz" or "easyjet"
     approx_arrival: bool = False  # arrival estimated (Wizz's timetable has no arrival times)
     minutes: int | None = None  # real take-off → landing time incl. layovers (local times can differ by time zone)
+    origin_city: str = ""
+    destination_city: str = ""
+    segments: tuple[Segment, ...] = ()  # each take-off and landing, when the flight has a connection
 
     @property
     def key(self) -> tuple:
@@ -50,6 +67,11 @@ class BusRide:
     price: float
     transfers: int
     booking_url: str
+    minutes: int | None = None  # real ride time (local clocks can differ by time zone)
+
+
+def _elapsed(start: datetime, end: datetime, real: int | None) -> int:
+    return real if real is not None else max(round((end - start).total_seconds() / 60), 0)
 
 
 @dataclass(frozen=True)
@@ -77,6 +99,18 @@ class Leg:
     @property
     def score(self) -> float:
         return self.total + self.penalty
+
+    @property
+    def minutes(self) -> int:
+        """First departure to last arrival, waits included (the airport transfer from home is not)."""
+        f = self.flight
+        total = _elapsed(f.departure, f.arrival, f.minutes)
+        for other in (self.bus, self.hop):
+            if other is None:
+                continue
+            gap = f.departure - other.arrival if self.direction == "out" else other.departure - f.arrival
+            total += _elapsed(other.departure, other.arrival, other.minutes) + max(round(gap.total_seconds() / 60), 0)
+        return total
 
     @property
     def flight_date(self) -> date:
@@ -129,3 +163,5 @@ class PlanResult:
     best_back_by_hub: dict[str, Leg]
     baseline: Trip | None  # cheapest trip flying from and to the home airport only
     warnings: list[str] = field(default_factory=list)
+    searches: int = 0  # flight searches made…
+    failed_searches: int = 0  # …and how many of them got no answer

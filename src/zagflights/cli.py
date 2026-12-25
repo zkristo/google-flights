@@ -66,7 +66,6 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--max-age-hours", type=float, default=20, help="re-search events whose prices are older than this (default 20)")
     ev.add_argument("--limit", type=int, default=4, help="at most this many searches per run (default 4)")
     ev.add_argument("--horizon-days", type=int, default=180, help="only events starting within this many days (default 180)")
-    ev.add_argument("--flex", type=int, default=1, help="also price ±N days for the date grid (default 1)")
 
     sub.add_parser("hubs", help="list the airports and how you get there")
     sub.add_parser("init-config", help=f"copy the default hubs.toml to {USER_CONFIG} for editing")
@@ -246,8 +245,9 @@ def cmd_events(args, console: Console) -> int:
     async def run():
         async with FlixBusClient(cache=Cache(DEFAULT_DIR)) as flix:
             return await refresh(Path(args.events_file), Path(args.out), config, search, bus_search=flix.search,
+                                 has_city=flix.has_city,
                                  max_age_hours=args.max_age_hours, limit=args.limit,
-                                 horizon_days=args.horizon_days, flex=args.flex,
+                                 horizon_days=args.horizon_days,
                                  progress=lambda m: console.print(m, highlight=False))
 
     report = asyncio.run(run())

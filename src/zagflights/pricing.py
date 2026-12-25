@@ -1,4 +1,4 @@
-"""Reprice Kiwi results with Ryanair's and Wizz Air's own fares (usually a few € cheaper),
+"""Reprice Kiwi results with Ryanair's, Wizz Air's and easyJet's own fares (cheaper by a few € to €15),
 and add the airlines' cheapest-of-the-day flights Kiwi didn't return."""
 
 from __future__ import annotations
@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 
 from .models import Flight
+from .providers.easyjet import EASYJET_CODES
 from .providers.ryanair import RYANAIR_CODES
 from .providers.wizz import WIZZ_CODES
 
@@ -17,6 +18,8 @@ def family(codes: tuple[str, ...]) -> str | None:
         return "ryanair"
     if codes and all(c in WIZZ_CODES for c in codes):
         return "wizz"
+    if codes and all(c in EASYJET_CODES for c in codes):
+        return "easyjet"
     return None
 
 
@@ -44,11 +47,12 @@ def merge(kiwi: list[Flight], direct: list[Flight]) -> list[Flight]:
 
 
 class DirectFares:
-    """Looks up Ryanair/Wizz fares for airport pairs, only where the airline flies the route."""
+    """Looks up Ryanair/Wizz/easyJet fares for airport pairs, only where the airline flies the route."""
 
-    def __init__(self, ryanair=None, wizz=None):
+    def __init__(self, ryanair=None, wizz=None, easyjet=None):
         self.ryanair = ryanair
         self.wizz = wizz
+        self.easyjet = easyjet
         self.failures: dict[str, set[str]] = {}  # airline → routes whose direct fares couldn't be fetched
 
     def _failed(self, airline: str, o: str, d: str) -> list[Flight]:
@@ -76,6 +80,12 @@ class DirectFares:
         except Exception:
             return self._failed("Wizz Air", o, d)
 
+    async def _easyjet(self, o: str, d: str, days: set[date], adults: int) -> list[Flight]:
+        try:
+            return await self.easyjet.fares(o, d, days, adults)
+        except Exception:
+            return self._failed("easyJet", o, d)
+
     async def improve(self, flights: list[Flight], pairs: set[tuple[str, str]], days: set[date], adults: int) -> list[Flight]:
         """Return ``flights`` merged with direct fares for every (origin, destination) in ``pairs``."""
         durations: dict[tuple[str, str], timedelta] = {}
@@ -85,7 +95,9 @@ class DirectFares:
                 durations.setdefault((f.origin, f.destination), f.arrival - f.departure)
                 if f.minutes is not None:
                     air_minutes.setdefault((f.origin, f.destination), f.minutes)
-        tasks = []
+        # easyJet publishes no route list, so only ask about routes where Kiwi found it flying non-stop
+        easyjet = {(f.origin, f.destination) for f in flights if f.stops == 0 and family(f.carrier_codes) == "easyjet"}
+        tasks = [self._easyjet(o, d, days, adults) for o, d in sorted(easyjet)] if self.easyjet else []
         for o, d in sorted(pairs):
             if len(o) != 3 or len(d) != 3 or o == d:
                 continue

@@ -28,6 +28,12 @@ def pick_city(results: list[dict], name: str) -> dict | None:
     return pool[0] if pool else None
 
 
+def _ride_minutes(dep: str, arr: str) -> int | None:
+    """Real ride time, when both ends come with their UTC offset."""
+    a, b = datetime.fromisoformat(dep), datetime.fromisoformat(arr)
+    return round((b - a).total_seconds() / 60) if a.tzinfo and b.tzinfo else None
+
+
 def parse_rides(data: dict, from_city: str, to_city: str, from_id: str, to_id: str, day: date, adults: int) -> list[BusRide]:
     stations = data.get("stations") or {}
     link = f"{SHOP}?departureCity={from_id}&arrivalCity={to_id}&rideDate={day:%d.%m.%Y}&adult={adults}&_locale=en"
@@ -53,6 +59,7 @@ def parse_rides(data: dict, from_city: str, to_city: str, from_id: str, to_id: s
                     price=round(float(total), 2),
                     transfers=max(len(r.get("legs") or [1]) - 1, 0),
                     booking_url=link,
+                    minutes=_ride_minutes(dep["date"], arr["date"]),
                 )
             )
     return sorted(rides, key=lambda b: (b.departure, b.price))
@@ -103,6 +110,15 @@ class FlixBusClient:
             task = asyncio.ensure_future(factory())
             self._inflight[key] = task
         return await task
+
+    async def has_city(self, name: str) -> bool:
+        """Does FlixBus know a city by exactly this name? (`city_id` settles for the closest match.)"""
+        known = self.cache.get("flix-exact", name.casefold(), CITY_TTL)
+        if known is None:
+            results = await self._get_json("/search/autocomplete/cities", {"q": name, "lang": "en"})
+            known = any(c.get("name", "").casefold() == name.strip().casefold() for c in results or [])
+            self.cache.set("flix-exact", name.casefold(), known)
+        return known
 
     async def city_id(self, name: str) -> str:
         cached = self.cache.get("flix-city", name.casefold(), CITY_TTL)

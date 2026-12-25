@@ -39,13 +39,13 @@ class FakeFlights:
         self.calls: list[tuple] = []
 
     async def search(self, fly_from, fly_to, day, flex_days=0, adults=1, max_stops=None, cabin_bag=False,
-                     checked_bag=False, price_to=None, one_for_city=False):
+                     checked_bag=False, price_to=None, one_for_city=False, until=None):
         self.calls.append((fly_from, fly_to, day, flex_days))
 
         def match(code, place):  # "Europe" behaves like Kiwi's region search
             return place == "Europe" or code in self.alias.get(place, [place])
 
-        lo, hi = day.toordinal() - flex_days, day.toordinal() + flex_days
+        lo, hi = day.toordinal() - flex_days, (until or day).toordinal() + flex_days
         found = sorted((f for f in self.flights if match(f.origin, fly_from) and match(f.destination, fly_to)
                         and lo <= f.departure.date().toordinal() <= hi
                         and (max_stops is None or f.stops <= max_stops)

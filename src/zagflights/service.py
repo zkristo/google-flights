@@ -11,6 +11,7 @@ from .models import PlanResult
 from .planner import Planner, Query
 from .pricing import DirectFares
 from .providers import FlixBusClient, KiwiClient
+from .providers.easyjet import EasyJetClient
 from .providers.fx import FxRates
 from .providers.ryanair import RyanairClient
 from .providers.wizz import WizzClient
@@ -36,6 +37,7 @@ async def find_trips(
             fx = await stack.enter_async_context(FxRates(cache=cache))
             ryanair = await stack.enter_async_context(RyanairClient(cache=cache))
             wizz = await stack.enter_async_context(WizzClient(fx, cache=cache))
-            direct = DirectFares(ryanair, wizz)
+            easyjet = await stack.enter_async_context(EasyJetClient(cache=cache))
+            direct = DirectFares(ryanair, wizz, easyjet)
         planner = Planner(config, hubs, kiwi, flix, direct=direct, progress=progress)
         return await planner.run(query)
