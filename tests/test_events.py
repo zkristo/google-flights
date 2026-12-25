@@ -121,6 +121,15 @@ def test_summarise_prices_every_day_on_its_own(config):
     json.dumps(entry)  # plain JSON all the way down
 
 
+def test_cities_come_from_whichever_flight_names_them(config):
+    res = _plan(config)
+    named = replace(res.back_legs[0].flight, origin_city="Athens")
+    res.back_legs[0] = replace(res.back_legs[0], flight=named)
+    entry = ev.summarise(TOMATO, res, [], [], NOW)
+    flight = entry["there"][2]["options"][0]["steps"][1]
+    assert flight["to"] == "ATH" and flight["toCity"] == "Athens" and flight["fromCity"] is None
+
+
 def test_a_bus_all_the_way_competes_with_flying(config):
     ride_there = replace(ride("Zagreb", "Athens", "2026-11-05T08:00", "2026-11-06T06:00", 20))
     entry = ev.summarise(TOMATO, _plan(config), [ride_there], [], NOW)
@@ -139,8 +148,10 @@ def test_choose_keeps_only_meaningfully_faster_options():
     assert kept(_opt(50, 10), _opt(30, 12)) == [30, 50]
     assert kept(_opt(50, 11), _opt(30, 12)) == [30]  # an hour isn't worth another line
     assert kept(_opt(50, 14), _opt(30, 12)) == [30]  # dearer and slower
-    # too many: the cheapest, the fastest, and the best trade between (€82 for 9.8 h, not €69 for 21 h)
-    assert kept(_opt(68, 22.6), _opt(69, 21), _opt(70, 17.8), _opt(82, 9.8), _opt(119, 6.7)) == [68, 82, 119]
+    assert kept(_opt(105.38, 10.2), _opt(107, 2.2)) == [107]  # eight hours longer to save €1.62: no
+    assert kept(_opt(60, 23), _opt(64, 14), _opt(158, 10)) == [64, 158]
+    # too many: the cheapest, the fastest, and the best trade between (€82 for 9.8 h, not €74 for 14 h)
+    assert kept(_opt(64, 22), _opt(74, 14), _opt(82, 9.8), _opt(119, 6.7)) == [64, 82, 119]
     # setting off at 02:00 has to save more than a few euros
     assert kept(_opt(27, 6, "2026-11-06T02:00"), _opt(30, 6)) == [30]
     assert kept(_opt(20, 6, "2026-11-06T02:00"), _opt(30, 6)) == [20]

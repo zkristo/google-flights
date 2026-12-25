@@ -92,7 +92,7 @@ def test_wizz_parsers():
     assert parse_version('<script src="https://be.wizzair.com/29.20.0/Api"></script>') == "29.20.0"
     assert parse_version("<html>nothing</html>") is None
     rows = parse_timetable(WIZZ_TT)
-    assert rows[1] == (datetime(2026, 11, 9, 6, 0), 8669.0, "HUF")
+    assert rows[1] == (datetime(2026, 11, 9, 6, 0), 8669.0, "HUF", False)
     km = distance_km((47.43694, 19.25556), (37.93636, 23.94447))  # BUD → ATH ≈ 1120 km
     assert 1050 < km < 1200 and timedelta(hours=2) < estimate_duration(km) < timedelta(hours=2, minutes=30)
 
@@ -252,3 +252,26 @@ def test_easyjet_reprices_only_routes_it_flies(tmp_path):
 
 def test_family_knows_every_easyjet_airline():
     assert {family((c,)) for c in ("U2", "EC", "DS")} == {"easyjet"} and family(("U2", "LH")) is None
+
+
+# ------------------------------------------------------------------ Wizz's one price per day
+
+def test_wizz_unknown_prices_are_not_free_flights():
+    day = lambda amount, kind, *deps: {"price": {"amount": amount, "currencyCode": "HUF"}, "priceType": kind,
+                                       "departureDates": [f"2026-12-{d}" for d in deps]}
+    rows = parse_timetable({"outboundFlights": [
+        day(0.0, "checkPrice", "27T05:00:00"), day(48190.0, "price", "28T05:00:00"), day(0.0, "price", "30T05:00:00"),
+        day(34690.0, "price", "29T05:00:00", "29T12:55:00")]})
+    assert [(r[0].day, r[1], r[3]) for r in rows] == [(28, 48190.0, False), (29, 34690.0, True), (29, 34690.0, True)]
+
+
+def test_a_days_price_goes_to_its_cheapest_flight_only():
+    wizz = lambda dep, arr, price, **kw: replace(flight("BUD", "IST", dep, arr, price, "Wizz Air"), carrier_codes=("W6",), **kw)
+    early, noon = ("2026-12-29T05:00", "2026-12-29T09:15"), ("2026-12-29T12:55", "2026-12-29T17:10")
+    direct = [wizz(*t, 94.89, source="wizz", day_price=True) for t in (early, noon)]
+    out = merge([wizz(*early, 171), wizz(*noon, 102)], direct)
+    assert {f.departure.hour: f.price for f in out} == {5: 171, 12: 94.89}
+    out = merge([wizz(*early, 171)], direct)  # Kiwi only knows the early one, so by its book that's the cheapest
+    assert {f.departure.hour: f.price for f in out} == {5: 94.89}
+    assert merge([], direct) == []  # no way to tell which flight costs that
+    assert merge([], [replace(direct[0], day_price=False)])[0].price == 94.89

@@ -87,6 +87,7 @@ def itinerary_to_flight(it: dict) -> Flight:
                 departure=datetime.fromisoformat(s["departureTime"]).replace(tzinfo=None),
                 arrival=datetime.fromisoformat(s["arrivalTime"]).replace(tzinfo=None),
                 minutes=round(s["durationSeconds"] / 60), carrier=s.get("carrierName") or s.get("carrier") or "?",
+                origin_city=s.get("fromCity") or "", destination_city=s.get("toCity") or "",
             ) for s in segs)
         except (KeyError, TypeError, ValueError):
             parts = ()

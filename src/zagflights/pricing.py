@@ -29,14 +29,27 @@ def merge(kiwi: list[Flight], direct: list[Flight]) -> list[Flight]:
     A non-stop Kiwi flight on the same route, at the same minute, by the same airline group is the
     same flight: keep Kiwi's details (exact arrival, flight number) but take the cheaper price and
     the airline's booking link. Direct fares with no Kiwi twin are added as-is.
+
+    A ``day_price`` belongs to just one of that day's flights: the one Kiwi has as the cheapest. If Kiwi
+    knows none of them there's no telling which, so it's left out rather than shown on the wrong flight.
     """
+    direct = [d for d in direct if d.price > 0]
     by_slot: dict[tuple, int] = {}
     out = list(kiwi)
     for i, f in enumerate(out):
         fam = family(f.carrier_codes)
         if f.stops == 0 and fam:
             by_slot.setdefault((f.origin, f.destination, f.departure, fam), i)
+    lowest: dict[tuple, float] = {}  # Kiwi's cheapest per route, day and airline
+    for (o, d, dep, fam), i in by_slot.items():
+        key = (o, d, dep.date(), fam)
+        lowest[key] = min(out[i].price, lowest.get(key, out[i].price))
+    known = {slot: out[i].price for slot, i in by_slot.items()}
     for d in direct:
+        if d.day_price:
+            price = known.get((d.origin, d.destination, d.departure, d.source))
+            if price is None or price > lowest[(d.origin, d.destination, d.departure.date(), d.source)]:
+                continue
         i = by_slot.get((d.origin, d.destination, d.departure, d.source))
         if i is None:
             out.append(d)

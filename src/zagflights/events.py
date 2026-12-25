@@ -36,6 +36,7 @@ ARRIVE_DAYS = (-2, 1)  # days you might arrive, counted from the event's first d
 LEAVE_DAYS = (-1, 2)  # days you might head home, counted from its last day
 OPTIONS = 3  # choices kept per day and direction
 HOUR = 6.0  # €/hour, to tell which of several in-between options is the best trade
+HOUR_SAVED = 1.0  # a slower option must save at least this many € for each extra hour
 WORTH_IT = 90  # a dearer option is only kept when it saves at least this many minutes
 NIGHT_COST = 5.0  # ranking only: setting off or arriving 00:00–06:00 must be this much cheaper to win
 MAX_RIDE = timedelta(hours=24)  # longest bus ride offered all the way to an event with an airport
@@ -127,14 +128,15 @@ def _t(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M")
 
 
-def _flight(f: Flight, hop: bool = False) -> dict:
+def _flight(f: Flight, cities: dict[str, str], hop: bool = False) -> dict:
     return {
         "kind": "flight", "hop": hop, "from": f.origin, "to": f.destination,
         "fromName": f.origin_name, "toName": f.destination_name,
+        "fromCity": cities.get(f.origin), "toCity": cities.get(f.destination),
         "dep": _t(f.departure), "arr": _t(f.arrival), "approxArrival": f.approx_arrival, "minutes": f.minutes,
         "price": f.price, "carriers": list(f.carriers), "via": list(f.route[1:-1]) if f.stops else [],
         "parts": [{"from": p.origin, "to": p.destination, "fromName": p.origin_name, "toName": p.destination_name,
-                   "dep": _t(p.departure), "arr": _t(p.arrival), "minutes": p.minutes, "carrier": p.carrier}
+                   "fromCity": p.origin_city, "toCity": p.destination_city, "dep": _t(p.departure), "arr": _t(p.arrival), "minutes": p.minutes, "carrier": p.carrier}
                   for p in f.segments],
         "source": f.source, "url": f.booking_url,
     }
@@ -145,7 +147,7 @@ def _bus(b: BusRide, transfer: dict | None = None) -> dict:
             "minutes": b.minutes, "price": b.price, "changes": b.transfers, "url": b.booking_url, "transfer": transfer}
 
 
-def leg_json(leg: Leg) -> dict:
+def leg_json(leg: Leg, cities: dict[str, str]) -> dict:
     steps: list[dict] = []
     if leg.bus is None:
         where = "Home → Zagreb airport" if leg.direction == "out" else "Zagreb airport → home"
@@ -154,9 +156,9 @@ def leg_json(leg: Leg) -> dict:
         stop = leg.stop
         steps.append(_bus(leg.bus, {"minutes": stop.transfer_min, "price": stop.transfer_cost}
                           if stop and (stop.transfer_min or stop.transfer_cost) else None))
-    flights = [_flight(leg.flight)]
+    flights = [_flight(leg.flight, cities)]
     if leg.hop:
-        flights = [_flight(leg.hop, hop=True), *flights] if leg.direction == "out" else [*flights, _flight(leg.hop, hop=True)]
+        flights = [_flight(leg.hop, cities, hop=True), *flights] if leg.direction == "out" else [*flights, _flight(leg.hop, cities, hop=True)]
     return {"mode": "fly", "airport": leg.hub.code, "airportName": leg.hub.name, "total": leg.total,
             "minutes": leg.minutes, "steps": [*steps, *flights] if leg.direction == "out" else [*flights, *steps]}
 
@@ -183,9 +185,9 @@ class Option:
         return (round(self.total + NIGHT_COST * night, 2), self.minutes, self.starts)
 
 
-def leg_option(leg: Leg) -> Option:
+def leg_option(leg: Leg, cities: dict[str, str] | None = None) -> Option:
     day = leg.flight.arrival.date() if leg.direction == "out" else leg.flight.departure.date()
-    return Option(day, leg.starts, leg.ends, leg.minutes, leg_json(leg))
+    return Option(day, leg.starts, leg.ends, leg.minutes, leg_json(leg, cities or {}))
 
 
 def ride_option(direction: str, r: BusRide) -> Option:
@@ -198,12 +200,17 @@ def ride_option(direction: str, r: BusRide) -> Option:
 def choose(options: list[Option]) -> list[Option]:
     """The cheapest option, then dearer ones only when each gets you there clearly faster.
 
-    When that leaves too many: the cheapest, the fastest, and the best trade of price for time between them.
+    The cheapest gives way when it saves next to nothing: nobody rides 8 hours longer for €2. When that leaves too many: the cheapest, the fastest, and the best trade of price for time between them.
     """
     kept: list[Option] = []
     for o in sorted(options, key=lambda o: o.rank):
         if not kept or o.minutes <= kept[-1].minutes - WORTH_IT:
             kept.append(o)
+    sensible: list[Option] = []
+    for o in reversed(kept):  # from the fastest: is going slower worth it?
+        if not sensible or sensible[0].rank[0] - o.rank[0] >= HOUR_SAVED * (o.minutes - sensible[0].minutes) / 60:
+            sensible.insert(0, o)
+    kept = sensible
     if len(kept) > OPTIONS:
         between = sorted(kept[1:-1], key=lambda o: o.total + HOUR * o.minutes / 60)[: OPTIONS - 2]
         kept = [o for o in kept if o in (kept[0], kept[-1]) or o in between]
@@ -214,11 +221,23 @@ def by_day(days: list[date], options: list[Option]) -> list[dict]:
     return [{"day": d.isoformat(), "options": [o.leg for o in choose([o for o in options if o.day == d])]} for d in days]
 
 
+def airport_cities(res: PlanResult | None) -> dict[str, str]:
+    """IATA code → city. Kiwi names the cities; the airlines' own fares only have codes."""
+    cities: dict[str, str] = {}
+    for leg in (*res.out_legs, *res.back_legs) if res else ():
+        for f in filter(None, (leg.flight, leg.hop)):
+            for code, city in ((f.origin, f.origin_city), (f.destination, f.destination_city)):
+                if city:
+                    cities.setdefault(code, city)
+    return cities
+
+
 def summarise(target: Target, res: PlanResult | None, outs: list[BusRide], backs: list[BusRide],
               searched_at: datetime) -> dict:
     """The event's entry in flights.json: the best ways there and home for each day around the event."""
-    there = [leg_option(leg) for leg in res.out_legs] if res else []
-    home = [leg_option(leg) for leg in res.back_legs] if res else []
+    cities = airport_cities(res)
+    there = [leg_option(leg, cities) for leg in res.out_legs] if res else []
+    home = [leg_option(leg, cities) for leg in res.back_legs] if res else []
     there += [ride_option("out", r) for r in outs]
     home += [ride_option("back", r) for r in backs]
     entry = {

@@ -48,15 +48,20 @@ def estimate_duration(km: float) -> timedelta:
     return timedelta(minutes=35 + km / 780 * 60)
 
 
-def parse_timetable(data: dict) -> list[tuple[datetime, float, str]]:
-    """(departure, price, currency) for every departure in a timetable response."""
+def parse_timetable(data: dict) -> list[tuple[datetime, float, str, bool]]:
+    """(departure, price, currency, shared) for every departure in a timetable response.
+
+    A day has one price, its cheapest flight's. With several departures that day it's ``shared``: true for one
+    of them, but Wizz doesn't say which. Days it has no price for come as 0 with the type "checkPrice".
+    """
     out = []
     for f in data.get("outboundFlights") or []:
         price = f.get("price") or {}
-        if price.get("amount") is None or f.get("priceType") == "soldOut":
+        if not price.get("amount") or f.get("priceType") in ("soldOut", "checkPrice"):
             continue
-        for dep in f.get("departureDates") or []:
-            out.append((datetime.fromisoformat(dep), float(price["amount"]), price.get("currencyCode") or "EUR"))
+        deps = f.get("departureDates") or []
+        for dep in deps:
+            out.append((datetime.fromisoformat(dep), float(price["amount"]), price.get("currencyCode") or "EUR", len(deps) > 1))
     return out
 
 
@@ -149,7 +154,7 @@ class WizzClient(HttpClient):
             duration, approx = estimate_duration(distance_km(tuple(a), tuple(b))), True
 
         flights = []
-        for dep, amount, currency in parse_timetable(data):
+        for dep, amount, currency, shared in parse_timetable(data):
             if dep.date() not in days:
                 continue
             eur = await self.fx.to_eur(amount, currency)
@@ -159,7 +164,7 @@ class WizzClient(HttpClient):
                 id=f"W6-{o}-{d}-{dep:%Y%m%d%H%M}", origin=o, destination=d, origin_name=o, destination_name=d,
                 departure=dep, arrival=dep + duration, price=round(eur * adults, 2), carriers=("Wizz Air",),
                 flight_numbers=(), stops=0, booking_url=booking_url(o, d, dep.date(), adults), route=(o, d),
-                carrier_codes=("W6",), source="wizz", approx_arrival=approx,
+                carrier_codes=("W6",), source="wizz", approx_arrival=approx, day_price=shared,
                 minutes=round(duration.total_seconds() / 60) if approx else None,
             ))
         return flights

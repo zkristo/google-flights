@@ -24,6 +24,8 @@ class Segment:
     arrival: datetime
     minutes: int
     carrier: str
+    origin_city: str = ""
+    destination_city: str = ""
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,7 @@ class Flight:
     minutes: int | None = None  # real take-off → landing time incl. layovers (local times can differ by time zone)
     origin_city: str = ""
     destination_city: str = ""
+    day_price: bool = False  # the airline only said "from €X that day", and it flies more than once that day
     segments: tuple[Segment, ...] = ()  # each take-off and landing, when the flight has a connection
 
     @property

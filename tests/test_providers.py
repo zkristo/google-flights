@@ -158,6 +158,7 @@ def test_connections_keep_each_flight_and_the_city_names():
     assert all(len(f.segments) == (f.stops + 1 if f.stops else 0) for f in flights)
     for f in flights:
         if f.segments:
+            assert f.segments[0].origin_city and f.segments[-1].destination_city == "Athens"
             assert f.segments[0].origin == f.origin and f.segments[-1].destination == f.destination
             assert f.segments[0].departure == f.departure and f.segments[-1].arrival == f.arrival
 
