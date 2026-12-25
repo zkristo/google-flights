@@ -6,9 +6,12 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: {gap: [1.5, 3, 5]}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.13"}
-      - run: pip install -q . && python probe.py
+      - run: pip install -q . && python probe.py ${{ matrix.gap }}
